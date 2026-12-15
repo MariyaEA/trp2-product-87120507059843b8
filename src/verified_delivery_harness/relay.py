@@ -1,0 +1,270 @@
+import asyncio
+import fcntl
+import inspect
+import json
+import logging
+import os
+import time
+from datetime import UTC, datetime
+
+from dotenv import load_dotenv
+
+from verified_delivery_harness.contracts import WorldConfig
+from verified_delivery_harness.server import (
+    deliver,
+    describe,
+    order_status,
+    storage,
+    submit_order,
+    traffic,
+)
+from verified_delivery_harness.world_client import WorldClient
+
+from .repository import source_digest
+
+load_dotenv()
+
+logging.basicConfig(level=logging.INFO)
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpx2").setLevel(logging.WARNING)
+
+logger = logging.getLogger("relay")
+
+START_DIGEST = source_digest()
+
+
+FACTORY_TOOLS = {
+    "describe": describe,
+    "submit_order": submit_order,
+    "order_status": order_status,
+    "deliver": deliver,
+}
+
+
+async def dispatch(item: dict) -> dict:
+    kind = item["kind"]
+
+    if kind == "webhook":
+        row = storage.get_order("halden-order-1")
+        if not row or item["run_id"] != row["run_id"]:
+            raise ValueError("Wrong run")
+        body = item["body"]
+        if isinstance(body, str):
+            body = json.loads(body)
+        if body.get("product_id", row["product_id"]) != row["product_id"]:
+            raise ValueError("Wrong product")
+        traffic.enqueue(
+            row["product_id"],
+            "webhook:" + item["webhook_id"],
+            item["type"],
+            None,
+            body.get("payload", body.get("data", body)),
+        )
+        return {}
+    if kind == "probe":
+        return {"status": 200, "body": {"ok": True}}
+    if kind not in ("health", "call"):
+        raise ValueError("Unsupported message kind")
+
+    tool_name = item.get("tool", "describe")
+    arguments = dict(item.get("args") or {})
+
+    if tool_name not in FACTORY_TOOLS:
+        raise ValueError("Unknown Factory tool")
+
+    if tool_name == "submit_order" and "world" in arguments:
+        arguments["world"] = WorldConfig.model_validate(arguments["world"])
+
+    handler = FACTORY_TOOLS[tool_name]
+
+    logger.info(
+        "Executing Factory tool: %s",
+        tool_name,
+    )
+
+    if tool_name == "deliver":
+        timeout = 8
+        if item.get("deadline"):
+            try:
+                timeout = max(
+                    0.01,
+                    (
+                        datetime.fromisoformat(item["deadline"]) - datetime.now(UTC)
+                    ).total_seconds()
+                    - 1,
+                )
+            except (TypeError, ValueError):
+                pass
+        return await traffic.deliver(**arguments, timeout=min(timeout, 12))
+    result = (
+        await handler(**arguments)
+        if inspect.iscoroutinefunction(handler)
+        else await asyncio.to_thread(
+            handler,
+            **arguments,
+        )
+    )
+
+    if hasattr(result, "model_dump"):
+        return result.model_dump(
+            mode="json",
+            exclude_none=True,
+        )
+
+    if not isinstance(result, dict):
+        raise TypeError("Invalid Factory tool response")
+
+    return result
+
+
+async def relay_call(session, name, arguments):
+    result = await session.call_tool(
+        name,
+        arguments=arguments,
+        read_timeout_seconds=40.0,
+    )
+
+    return WorldClient.parse_result(result)
+
+
+async def answer(session, item):
+    started = time.monotonic()
+    reply = {"message_id": item["message_id"]}
+    try:
+        reply["output"] = await dispatch(item)
+    except Exception as exc:  # noqa: BLE001 - isolate individual jobs and redact errors
+        logger.warning("Dispatch failed %s", type(exc).__name__)
+        reply["error"] = {"code": "dispatch_error"}
+    with storage.connection() as c:
+        c.execute(
+            "INSERT OR IGNORE INTO relay_outbox VALUES(?,?,NULL)",
+            (item["message_id"], json.dumps(reply)),
+        )
+        reply = json.loads(
+            c.execute(
+                "SELECT reply FROM relay_outbox WHERE mid=?", (item["message_id"],)
+            ).fetchone()[0]
+        )
+    await acknowledge(session, reply, started)
+
+
+async def acknowledge(session, reply, started):
+    for attempt in range(3):
+        try:
+            result = await relay_call(session, "endpoint_reply", reply)
+            if result.get("status") in ("accepted", "duplicate", "expired", "unknown"):
+                with storage.connection() as c:
+                    c.execute(
+                        "UPDATE relay_outbox SET status=? WHERE mid=?",
+                        (result["status"], reply["message_id"]),
+                    )
+            logger.info(
+                "Reply %s %s %.2fs",
+                reply["message_id"],
+                result.get("status"),
+                time.monotonic() - started,
+            )
+            return
+        except Exception as exc:  # noqa: BLE001 - isolate individual jobs and redact errors
+            logger.warning("Reply failed %s", type(exc).__name__)
+            await asyncio.sleep(0.25 * 2**attempt)
+    raise ConnectionError("Relay acknowledgement unavailable")
+
+
+async def listen(session):
+    with storage.connection() as c:
+        c.execute(
+            "CREATE TABLE IF NOT EXISTS relay_outbox(mid TEXT PRIMARY KEY, reply TEXT, status TEXT)"
+        )
+        outstanding = c.execute(
+            "SELECT reply FROM relay_outbox WHERE status IS NULL"
+        ).fetchall()
+    for entry in outstanding:
+        await acknowledge(session, json.loads(entry[0]), time.monotonic())
+    pending = set()
+    async with asyncio.TaskGroup() as group:
+        while True:
+            if len(pending) >= 32:
+                await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            response = await relay_call(session, "endpoint_inbox_next", {"wait_s": 10})
+            row = storage.get_order("halden-order-1")
+            if row:
+                active = traffic.deployment.active_release(row["product_id"])
+                with storage.connection() as c:
+                    c.execute(
+                        "CREATE TABLE IF NOT EXISTS heartbeat(id INTEGER PRIMARY KEY, seen REAL, digest TEXT, sha TEXT, enabled INTEGER)"
+                    )
+                    c.execute(
+                        "INSERT OR REPLACE INTO heartbeat VALUES(1,?,?,?,?)",
+                        (
+                            time.time(),
+                            START_DIGEST,
+                            (active or {}).get("commit_sha"),
+                            os.getenv("ENABLE_ORDER_PROCESSING", "true").lower()
+                            == "true",
+                        ),
+                    )
+            if item := response.get("item"):
+                task = group.create_task(answer(session, item))
+                pending.add(task)
+                task.add_done_callback(pending.discard)
+
+
+async def main():
+    with await asyncio.to_thread(open, storage.db_path + ".relay.lock", "a") as lock:
+        await serve(lock)
+
+
+async def serve(lock):
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    traffic.recover()
+    client = WorldClient(
+        mcp_url=os.environ["SIMHOURS_RELAY_URL"],
+        token=os.environ["SIMHOURS_RELAY_KEY"],
+        timeout=40.0,
+    )
+
+    while True:
+        try:
+            print(
+                "Connecting to Sim Hours Relay...",
+                flush=True,
+            )
+
+            async with client.session() as session:
+                print(
+                    "Connected successfully.",
+                    flush=True,
+                )
+
+                print(
+                    "Listening for incoming messages...",
+                    flush=True,
+                )
+
+                print(
+                    "Background order processing: "
+                    + os.getenv(
+                        "ENABLE_ORDER_PROCESSING",
+                        "true",
+                    ),
+                    flush=True,
+                )
+
+                await listen(session)
+
+        except Exception as exc:  # noqa: BLE001 - isolate individual jobs and redact errors
+            logger.warning(
+                "Relay connection error: %s. Reconnecting...",
+                type(exc).__name__,
+            )
+
+            await asyncio.sleep(2)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nRelay stopped.")
